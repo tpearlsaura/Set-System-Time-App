@@ -18,46 +18,77 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install PyInstaller
+      - name: Install PyInstaller & Pillow
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller
+          pip install pyinstaller pillow
 
       - name: Auto-detect .py & Build EXE
         shell: python
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: |
-          import glob, pathlib, subprocess, sys
+          import glob, os, pathlib, subprocess, sys, textwrap
+          from PIL import Image
 
-          py_files = glob.glob("*.py")
+          if hasattr(sys.stdout, "reconfigure"):
+              sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+          icon_candidates = []
+          for ext in ("*.ico", "*.png", "*.jpg", "*.jpeg", "*.webp"):
+              icon_candidates.extend(sorted(glob.glob(ext)))
+
+          if not icon_candidates:
+              raise FileNotFoundError("No icon or image file found in root directory!")
+
+          src_img = icon_candidates[0]
+          print(f"Using icon source: {src_img}")
+
+          with Image.open(src_img) as raw_img:
+              rgba_img = raw_img.convert("RGBA")
+              w, h = rgba_img.size
+              max_dim = max(w, h)
+              target_sizes = [
+                  s for s in [(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
+                  if s[0] <= max_dim or s[0] <= 64
+              ] or [(min(w, 256), min(h, 256))]
+              rgba_img.save("valid_icon.ico", format="ICO", sizes=target_sizes)
+
+          py_files = sorted(glob.glob("*.py"))
           if not py_files:
-              raise FileNotFoundError("Không tìm thấy file .py nào trong thư mục gốc!")
-          target_py = py_files[0]
-          print(f"Đang đóng gói file: {target_py}")
+              raise FileNotFoundError("No .py file found in root directory!")
+
+          preferred = ["main.py", "app.py", "launcher.py"]
+          target_py = next((f for f in preferred if f in py_files), py_files[0])
+          print(f"Building EXE from: {target_py}")
 
           p = pathlib.Path(target_py)
           code = p.read_text(encoding="utf-8")
-          inject = """import sys, os, tkinter as tk
-          _orig_init = tk.Tk.__init__
-          def _custom_init(self, *args, **kwargs):
-              _orig_init(self, *args, **kwargs)
-              try:
-                  base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-                  ico = os.path.join(base, "icon.ico")
-                  if os.path.exists(ico):
-                      self.iconbitmap(ico)
-              except Exception:
-                  pass
-          tk.Tk.__init__ = _custom_init
-          """
+
+          inject = textwrap.dedent("""\
+              import os as _os, sys as _sys, tkinter as _tk
+              _orig_tk_init = _tk.Tk.__init__
+              def _custom_tk_init(self, *args, **kwargs):
+                  _orig_tk_init(self, *args, **kwargs)
+                  try:
+                      base = getattr(_sys, "_MEIPASS", _os.path.dirname(_os.path.abspath(__file__)))
+                      ico = _os.path.join(base, "valid_icon.ico")
+                      if _os.path.exists(ico):
+                          self.iconbitmap(ico)
+                  except Exception:
+                      pass
+              _tk.Tk.__init__ = _custom_tk_init
+          """)
           p.write_text(inject + "\n" + code, encoding="utf-8")
 
           cmd = [
               sys.executable, "-m", "PyInstaller",
               "--noconfirm", "--onefile", "--windowed", "--uac-admin",
-              "--icon=icon.ico",
-              "--add-data=icon.ico;.",
+              "--icon=valid_icon.ico",
+              "--add-data=valid_icon.ico;.",
               "--name=TimeShiftLauncher",
-              target_py
+              target_py,
           ]
           subprocess.run(cmd, check=True)
 
@@ -66,4 +97,3 @@ jobs:
         with:
           name: TimeShiftLauncher-Windows
           path: dist/TimeShiftLauncher.exe
-
