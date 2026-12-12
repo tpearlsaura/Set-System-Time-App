@@ -2,17 +2,15 @@ import ctypes
 from ctypes import wintypes
 import datetime
 import os
+import socket
+import struct
 import subprocess
 import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-import urllib.request
-import struct
-import socket
 
 
-# --- Win32 SYSTEMTIME cho SetSystemTime (luôn dùng giờ UTC) ---
 class SYSTEMTIME(ctypes.Structure):
     _fields_ = [
         ("wYear", wintypes.WORD),
@@ -44,7 +42,6 @@ def set_system_utc_time(dt_utc: datetime.datetime) -> bool:
 
 
 def fetch_ntp_utc_time(timeout: float = 2.5) -> datetime.datetime | None:
-    """Lấy thời gian UTC chuẩn từ máy chủ NTP (không phụ thuộc đồng hồ máy hiện tại)."""
     ntp_servers = [
         "pool.ntp.org",
         "time.windows.com",
@@ -59,7 +56,6 @@ def fetch_ntp_utc_time(timeout: float = 2.5) -> datetime.datetime | None:
                 sock.sendto(packet, (server, 123))
                 data, _ = sock.recvfrom(1024)
                 if len(data) >= 48:
-                    # Timestamp bắt đầu từ byte 40, tính từ 1900-01-01
                     secs = struct.unpack("!I", data[40:44])[0]
                     ntp_epoch = datetime.datetime(1900, 1, 1, tzinfo=datetime.timezone.utc)
                     return ntp_epoch + datetime.timedelta(seconds=secs)
@@ -69,165 +65,158 @@ def fetch_ntp_utc_time(timeout: float = 2.5) -> datetime.datetime | None:
 
 
 def restore_real_time(start_real_local: datetime.datetime, elapsed_sec: float) -> str:
-    """Khôi phục giờ thực: ưu tiên NTP, fallback sang giờ gốc + thời gian đã trôi qua."""
     ntp_utc = fetch_ntp_utc_time()
-    if ntp_utc is not None:
-        if set_system_utc_time(ntp_utc):
-            return "Đã khôi phục giờ thực chuẩn qua NTP."
+    if ntp_utc is not None and set_system_utc_time(ntp_utc):
+        return "Restored real time via NTP."
 
-    # Fallback nếu mất mạng hoặc NTP bị chặn
     fallback_local = start_real_local + datetime.timedelta(seconds=max(0.0, elapsed_sec))
     fallback_utc = fallback_local.astimezone(datetime.timezone.utc)
     if set_system_utc_time(fallback_utc):
-        return "Đã khôi phục giờ thực (chế độ ngoại tuyến)."
+        return "Restored real time (offline mode)."
 
-    return "Cảnh báo: Không thể tự đổi lại giờ. Hãy chạy lại với quyền Administrator!"
+    return "Failed to restore time. Run as Administrator."
 
 
-class TimeShiftLauncherApp:
+def is_process_running(pid: int) -> bool:
+    try:
+        out = subprocess.check_output(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            text=True,
+            errors="ignore",
+        )
+        return str(pid) in out
+    except Exception:
+        return False
+
+
+def is_image_running(image_name: str) -> bool:
+    try:
+        out = subprocess.check_output(
+            ["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/NH"],
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            text=True,
+            errors="ignore",
+        )
+        return image_name.lower() in out.lower()
+    except Exception:
+        return False
+
+
+class TimeShiftApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Time Shift Game Launcher")
-        self.root.geometry("520x320")
+        self.root.title("Time Shift Launcher")
+        self.root.geometry("460x210")
         self.root.resizable(False, False)
 
         self.running = False
         self._build_ui()
-        self._fill_current_local_time()
 
     def _build_ui(self):
-        pad = {"padx": 12, "pady": 6}
+        pad = {"padx": 14, "pady": (12, 4)}
 
-        # Chọn file game
-        ttk.Label(self.root, text="1. Chọn file game / ứng dụng (.exe):").pack(anchor="w", **pad)
-        file_frame = ttk.Frame(self.root)
-        file_frame.pack(fill="x", padx=12)
+        # Game file
+        ttk.Label(self.root, text="Game File").pack(anchor="w", **pad)
+        file_row = ttk.Frame(self.root)
+        file_row.pack(fill="x", padx=14)
 
         self.file_var = tk.StringVar()
-        ttk.Entry(file_frame, textvariable=self.file_var).pack(side="left", fill="x", expand=True)
-        ttk.Button(file_frame, text="Chọn file...", command=self.browse_file).pack(side="left", padx=(6, 0))
+        ttk.Entry(file_row, textvariable=self.file_var).pack(side="left", fill="x", expand=True)
+        ttk.Button(file_row, text="Browse", command=self.browse_file).pack(side="left", padx=(8, 0))
 
-        # Nhập thời gian lùi về (giờ địa phương máy tính)
-        ttk.Label(self.root, text="2. Thời gian lùi về (Giờ máy tính: YYYY-MM-DD HH:MM:SS):").pack(anchor="w", **pad)
-        time_frame = ttk.Frame(self.root)
-        time_frame.pack(fill="x", padx=12)
+        # Days back
+        ttk.Label(self.root, text="Days Back").pack(anchor="w", **pad)
+        days_row = ttk.Frame(self.root)
+        days_row.pack(fill="x", padx=14)
 
-        self.dt_var = tk.StringVar()
-        ttk.Entry(time_frame, textvariable=self.dt_var, width=28).pack(side="left")
-        ttk.Button(time_frame, text="Lùi 1 năm", command=lambda: self.shift_years(-1)).pack(side="left", padx=(6, 0))
-        ttk.Button(time_frame, text="Lùi 30 ngày", command=lambda: self.shift_days(-30)).pack(side="left", padx=(4, 0))
+        self.days_var = tk.StringVar(value="30")
+        ttk.Spinbox(days_row, from_=1, to=36500, textvariable=self.days_var, width=12).pack(side="left")
 
-        # Nút chạy
-        btn_frame = ttk.Frame(self.root)
-        btn_frame.pack(pady=16)
+        self.start_btn = ttk.Button(days_row, text="Start", command=self.start_app)
+        self.start_btn.pack(side="right")
 
-        self.run_btn = ttk.Button(btn_frame, text="Lùi giờ & Mở game", command=self.start_flow)
-        self.run_btn.pack()
-
-        # Trạng thái
-        self.status_var = tk.StringVar(value="Sẵn sàng. Hãy chạy script bằng quyền Administrator.")
-        ttk.Label(
-            self.root,
-            textvariable=self.status_var,
-            wraplength=480,
-            foreground="#1f4e78",
-        ).pack(padx=12, pady=6)
-
-        self.note_var = tk.StringVar(
-            value="Lưu ý: Khi tắt game, script sẽ tự trả đồng hồ về thời gian thực."
+        # Status
+        self.status_var = tk.StringVar(value="Ready")
+        ttk.Label(self.root, textvariable=self.status_var, foreground="#333333").pack(
+            anchor="w", padx=14, pady=(16, 0)
         )
-        ttk.Label(self.root, textvariable=self.note_var, wraplength=480, foreground="#666666").pack(padx=12)
-
-    def _fill_current_local_time(self):
-        now = datetime.datetime.now()
-        self.dt_var.set(now.strftime("%Y-%m-%d %H:%M:%S"))
-
-    def shift_years(self, years: int):
-        try:
-            dt = datetime.datetime.strptime(self.dt_var.get().strip(), "%Y-%m-%d %H:%M:%S")
-            try:
-                shifted = dt.replace(year=dt.year + years)
-            except ValueError:
-                # Xử lý năm nhuận 29/02
-                shifted = dt.replace(month=2, day=28, year=dt.year + years)
-            self.dt_var.set(shifted.strftime("%Y-%m-%d %H:%M:%S"))
-        except ValueError:
-            messagebox.showerror("Lỗi định dạng", "Thời gian phải theo dạng YYYY-MM-DD HH:MM:SS")
-
-    def shift_days(self, days: int):
-        try:
-            dt = datetime.datetime.strptime(self.dt_var.get().strip(), "%Y-%m-%d %H:%M:%S")
-            shifted = dt + datetime.timedelta(days=days)
-            self.dt_var.set(shifted.strftime("%Y-%m-%d %H:%M:%S"))
-        except ValueError:
-            messagebox.showerror("Lỗi định dạng", "Thời gian phải theo dạng YYYY-MM-DD HH:MM:SS")
 
     def browse_file(self):
         path = filedialog.askopenfilename(
-            title="Chọn file game",
-            filetypes=[("Executable files", "*.exe"), ("All files", "*.*")],
+            title="Select Game",
+            filetypes=[("Executable", "*.exe"), ("All Files", "*.*")],
         )
         if path:
             self.file_var.set(path)
 
-    def start_flow(self):
+    def start_app(self):
         if self.running:
             return
 
         exe_path = self.file_var.get().strip()
         if not exe_path or not os.path.isfile(exe_path):
-            messagebox.showwarning("Thiếu file", "Vui lòng chọn một file hợp lệ trước.")
+            messagebox.showwarning("Missing File", "Select a valid executable file.")
             return
 
         try:
-            target_local = datetime.datetime.strptime(self.dt_var.get().strip(), "%Y-%m-%d %H:%M:%S")
+            days = int(self.days_var.get().strip())
+            if days < 0:
+                raise ValueError
         except ValueError:
-            messagebox.showerror("Sai định dạng ngày giờ", "Nhập đúng định dạng: YYYY-MM-DD HH:MM:SS")
+            messagebox.showerror("Invalid Input", "Enter a valid number of days.")
             return
 
         self.running = True
-        self.run_btn.config(state="disabled")
-        threading.Thread(target=self._worker, args=(exe_path, target_local), daemon=True).start()
+        self.start_btn.config(state="disabled")
+        threading.Thread(target=self._worker, args=(exe_path, days), daemon=True).start()
 
     def _set_status(self, text: str):
         self.root.after(0, lambda: self.status_var.set(text))
 
-    def _worker(self, exe_path: str, target_local: datetime.datetime):
-        # Ghi nhận thời gian thực trước khi đổi giờ
+    def _worker(self, exe_path: str, days: int):
         start_real_local = datetime.datetime.now().astimezone()
         t_start_mono = time.monotonic()
 
-        local_tz = datetime.datetime.now().astimezone().tzinfo
-        target_utc = target_local.replace(tzinfo=local_tz).astimezone(datetime.timezone.utc)
+        target_local = start_real_local - datetime.timedelta(days=days)
+        target_utc = target_local.astimezone(datetime.timezone.utc)
 
-        self._set_status("Đang lùi đồng hồ hệ thống...")
+        self._set_status("Shifting time...")
         if not set_system_utc_time(target_utc):
-            self._set_status("Lỗi: Không thể đổi giờ. Hãy mở Python/Terminal bằng Run as Administrator!")
+            self._set_status("Failed: Run as Administrator.")
             self.root.after(0, self._unlock_ui)
             return
 
-        proc = None
         try:
-            self._set_status(f"Đã lùi về {target_local}. Đang mở game...")
+            self._set_status(f"Launching ({days}d back)...")
             work_dir = os.path.dirname(os.path.abspath(exe_path)) or None
+            base_name = os.path.basename(exe_path)
             proc = subprocess.Popen([exe_path], cwd=work_dir)
-            self._set_status("Game đang chạy với thời gian đã lùi. Hãy tắt game để trả về giờ thực...")
-            proc.wait()
+
+            grace_sec = 10.0
+            t_wait = time.monotonic()
+            while time.monotonic() - t_wait < grace_sec:
+                time.sleep(1)
+
+            while is_process_running(proc.pid) or is_image_running(base_name):
+                self._set_status("Running...")
+                time.sleep(2)
+
         except Exception as exc:
-            self._set_status(f"Lỗi khi mở game: {exc}")
+            self._set_status(f"Error: {exc}")
         finally:
             elapsed = time.monotonic() - t_start_mono
-            self._set_status("Game đã tắt. Đang khôi phục thời gian thực...")
+            self._set_status("Restoring time...")
             msg = restore_real_time(start_real_local, elapsed)
             self._set_status(msg)
             self.root.after(0, self._unlock_ui)
 
     def _unlock_ui(self):
         self.running = False
-        self.run_btn.config(state="normal")
+        self.start_btn.config(state="normal")
 
 
 if __name__ == "__main__":
     root = tk.Tk()
-    app = TimeShiftLauncherApp(root)
+    app = TimeShiftApp(root)
     root.mainloop()
