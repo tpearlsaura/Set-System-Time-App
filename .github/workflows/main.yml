@@ -35,33 +35,25 @@ jobs:
           if hasattr(sys.stdout, "reconfigure"):
               sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-          icon_candidates = []
-          for ext in ("*.ico", "*.png", "*.jpg", "*.jpeg", "*.webp"):
-              icon_candidates.extend(sorted(glob.glob(ext)))
+          bg_src = "images (1).jpg"
+          if not os.path.isfile(bg_src):
+              raise FileNotFoundError(f"Khong tim thay file anh: {bg_src}")
 
-          if not icon_candidates:
-              raise FileNotFoundError("No icon or image file found in root directory!")
-
-          src_img = icon_candidates[0]
-          print(f"Using icon source: {src_img}")
-
-          with Image.open(src_img) as raw_img:
+          with Image.open(bg_src) as raw_img:
               rgba_img = raw_img.convert("RGBA")
-              w, h = rgba_img.size
-              max_dim = max(w, h)
-              target_sizes = [
-                  s for s in [(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
-                  if s[0] <= max_dim or s[0] <= 64
-              ] or [(min(w, 256), min(h, 256))]
-              rgba_img.save("valid_icon.ico", format="ICO", sizes=target_sizes)
+              rgba_img.save(
+                  "valid_icon.ico",
+                  format="ICO",
+                  sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+              )
 
           py_files = sorted(glob.glob("*.py"))
           if not py_files:
-              raise FileNotFoundError("No .py file found in root directory!")
+              raise FileNotFoundError("Khong tim thay file .py nao trong thu muc goc!")
 
-          preferred = ["main.py", "app.py", "launcher.py"]
+          preferred = ["timeshift.py", "main.py", "app.py", "launcher.py"]
           target_py = next((f for f in preferred if f in py_files), py_files[0])
-          print(f"Building EXE from: {target_py}")
+          print(f"Building EXE from: {target_py} with background: {bg_src}")
 
           p = pathlib.Path(target_py)
           code = p.read_text(encoding="utf-8")
@@ -85,8 +77,11 @@ jobs:
           cmd = [
               sys.executable, "-m", "PyInstaller",
               "--noconfirm", "--onefile", "--windowed", "--uac-admin",
+              "--hidden-import=ctypes",
+              "--hidden-import=_ctypes",
               "--icon=valid_icon.ico",
               "--add-data=valid_icon.ico;.",
+              f"--add-data={bg_src};.",
               "--name=TimeShiftLauncher",
               target_py,
           ]
