@@ -1,5 +1,4 @@
 import ctypes
-from ctypes import wintypes
 import datetime
 import json
 import os
@@ -46,21 +45,49 @@ def find_default_bg() -> str:
 
 class SYSTEMTIME(ctypes.Structure):
     _fields_ = [
-        ("wYear", wintypes.WORD),
-        ("wMonth", wintypes.WORD),
-        ("wDayOfWeek", wintypes.WORD),
-        ("wDay", wintypes.WORD),
-        ("wHour", wintypes.WORD),
-        ("wMinute", wintypes.WORD),
-        ("wSecond", wintypes.WORD),
-        ("wMilliseconds", wintypes.WORD),
+        ("wYear", ctypes.c_ushort),
+        ("wMonth", ctypes.c_ushort),
+        ("wDayOfWeek", ctypes.c_ushort),
+        ("wDay", ctypes.c_ushort),
+        ("wHour", ctypes.c_ushort),
+        ("wMinute", ctypes.c_ushort),
+        ("wSecond", ctypes.c_ushort),
+        ("wMilliseconds", ctypes.c_ushort),
     ]
 
 
+class LUID(ctypes.Structure):
+    _fields_ = [("LowPart", ctypes.c_ulong), ("HighPart", ctypes.c_long)]
+
+
+class LUID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("Luid", LUID), ("Attributes", ctypes.c_ulong)]
+
+
+class TOKEN_PRIVILEGES(ctypes.Structure):
+    _fields_ = [("PrivilegeCount", ctypes.c_ulong), ("Privileges", LUID_AND_ATTRIBUTES * 1)]
+
+
 kernel32 = ctypes.windll.kernel32
+advapi32 = ctypes.windll.advapi32
+
+
+def enable_systemtime_privilege() -> None:
+    try:
+        h_token = ctypes.c_void_p()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0020 | 0x0008, ctypes.byref(h_token)):
+            return
+        luid = LUID()
+        if advapi32.LookupPrivilegeValueW(None, "SeSystemtimePrivilege", ctypes.byref(luid)):
+            tp = TOKEN_PRIVILEGES(1, (LUID_AND_ATTRIBUTES(luid, 0x00000002),))
+            advapi32.AdjustTokenPrivileges(h_token, False, ctypes.byref(tp), 0, None, None)
+        kernel32.CloseHandle(h_token)
+    except Exception:
+        pass
 
 
 def set_utc_clock(dt_utc: datetime.datetime) -> bool:
+    enable_systemtime_privilege()
     st = SYSTEMTIME(
         dt_utc.year,
         dt_utc.month,
@@ -71,12 +98,15 @@ def set_utc_clock(dt_utc: datetime.datetime) -> bool:
         dt_utc.second,
         dt_utc.microsecond // 1000,
     )
-    return bool(kernel32.SetSystemTime(ctypes.byref(st)))
+    ok1 = bool(kernel32.SetSystemTime(ctypes.byref(st)))
+    ok2 = bool(kernel32.SetSystemTime(ctypes.byref(st)))
+    return ok1 or ok2
 
 
-def query_ntp_utc(timeout: float = 2.5) -> datetime.datetime | None:
-    servers = ["pool.ntp.org", "time.windows.com", "time.google.com", "time.cloudflare.com"]
+def query_ntp_utc(timeout: float = 2.0) -> datetime.datetime | None:
+    servers = ["time.windows.com", "pool.ntp.org", "time.google.com", "time.cloudflare.com"]
     pkt = b"\x1b" + 47 * b"\0"
+    ntp_epoch_offset = 2208988800
     for host in servers:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -85,20 +115,20 @@ def query_ntp_utc(timeout: float = 2.5) -> datetime.datetime | None:
                 data, _ = s.recvfrom(1024)
                 if len(data) >= 48:
                     secs = struct.unpack("!I", data[40:44])[0]
-                    return datetime.datetime(1900, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(
-                        seconds=secs
-                    )
+                    unix_ts = secs - ntp_epoch_offset
+                    if unix_ts > 0:
+                        return datetime.datetime.fromtimestamp(unix_ts, tz=datetime.timezone.utc)
         except Exception:
             continue
     return None
 
 
-def restore_clock(orig_local: datetime.datetime, elapsed: float) -> str:
+def restore_clock(orig_utc: datetime.datetime, elapsed: float) -> str:
     ntp_dt = query_ntp_utc()
     if ntp_dt is not None and set_utc_clock(ntp_dt):
         return "ntp_ok"
-    fallback_local = orig_local + datetime.timedelta(seconds=max(0.0, elapsed))
-    if set_utc_clock(fallback_local.astimezone(datetime.timezone.utc)):
+    fallback_utc = orig_utc + datetime.timedelta(seconds=max(0.0, elapsed))
+    if set_utc_clock(fallback_utc):
         return "offline_ok"
     return "restore_fail"
 
@@ -136,13 +166,12 @@ def proc_name_alive(name: str) -> bool:
 
 STRINGS = {
     "vi": {
-        "title": "Time Shift 2018",
+        "title": "TimeShiftLauncher",
         "game_file": "File game (.exe)",
         "browse": "Chọn",
         "target_date": "Ngày / Tháng / Năm lùi về",
         "extra_proc": "Tiến trình phụ (tuỳ chọn, vd: GTA5.exe)",
         "start": "Start",
-        "settings": "Settings",
         "ready": "Sẵn sàng",
         "need_admin": "Cần chạy bằng quyền Administrator",
         "shifting": "Đang đổi ngày giờ...",
@@ -165,13 +194,12 @@ STRINGS = {
         "save": "Lưu",
     },
     "en": {
-        "title": "Time Shift 2018",
+        "title": "TimeShiftLauncher",
         "game_file": "Game File (.exe)",
         "browse": "Browse",
         "target_date": "Target Date (DD / MM / YYYY)",
         "extra_proc": "Extra Process (optional, e.g. GTA5.exe)",
         "start": "Start",
-        "settings": "Settings",
         "ready": "Ready",
         "need_admin": "Run as Administrator required",
         "shifting": "Shifting date...",
@@ -198,7 +226,7 @@ STRINGS = {
 
 def load_cfg() -> dict:
     default = {
-        "lang": "vi",
+        "lang": "en",
         "bg_path": find_default_bg(),
         "last_exe": "",
         "extra_proc": "",
@@ -236,7 +264,7 @@ class SettingsDialog(tk.Toplevel):
         self.transient(parent.root)
         self.grab_set()
 
-        self.lang_var = tk.StringVar(value=parent.cfg.get("lang", "vi"))
+        self.lang_var = tk.StringVar(value=parent.cfg.get("lang", "en"))
         self.bg_var = tk.StringVar(value=parent.cfg.get("bg_path", ""))
         self.scan_2s_var = tk.BooleanVar(value=bool(parent.cfg.get("scan_2s", True)))
 
@@ -245,7 +273,7 @@ class SettingsDialog(tk.Toplevel):
         body.columnconfigure(1, weight=1)
 
         ttk.Label(body, text=t["lang"]).grid(row=0, column=0, sticky="w", pady=(0, 8))
-        lang_box = ttk.Combobox(body, textvariable=self.lang_var, values=["vi", "en"], state="readonly", width=10)
+        lang_box = ttk.Combobox(body, textvariable=self.lang_var, values=["en", "vi"], state="readonly", width=10)
         lang_box.grid(row=0, column=1, sticky="w", pady=(0, 8))
 
         ttk.Label(body, text=t["bg_img"]).grid(row=1, column=0, sticky="w", pady=(0, 8))
@@ -285,7 +313,7 @@ class SettingsDialog(tk.Toplevel):
 
 
 class LauncherGUI:
-    W, H = 560, 340
+    W, H = 560, 310
 
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -302,13 +330,14 @@ class LauncherGUI:
         self.canvas.pack(fill="both", expand=True)
 
         self.panel = tk.Frame(self.root, bg="#14171d", padx=14, pady=12)
-        self.canvas.create_window(self.W // 2, self.H // 2, window=self.panel, width=516, height=296)
+        self.canvas.create_window(self.W // 2, self.H // 2, window=self.panel, width=516, height=266)
 
         style = ttk.Style(self.root)
         style.theme_use("clam")
         style.configure("Dark.TLabel", background="#14171d", foreground="#f2f4f8", font=("Segoe UI", 9))
         style.configure("Muted.TLabel", background="#14171d", foreground="#9aa4b2", font=("Segoe UI", 9))
         style.configure("Dark.TButton", font=("Segoe UI", 9, "bold"), padding=5)
+        style.configure("Icon.TButton", font=("Segoe UI Symbol", 10), padding=(4, 2))
         style.configure("Dark.TEntry", fieldbackground="#202530", foreground="#ffffff")
 
         self._build_controls()
@@ -316,22 +345,11 @@ class LauncherGUI:
         self.refresh_ui()
 
     def t(self) -> dict:
-        return STRINGS.get(self.cfg.get("lang", "vi"), STRINGS["vi"])
+        return STRINGS.get(self.cfg.get("lang", "en"), STRINGS["en"])
 
     def _build_controls(self):
-        top = tk.Frame(self.panel, bg="#14171d")
-        top.pack(fill="x")
-
-        self.lbl_title = tk.Label(
-            top, text="Time Shift 2018", bg="#14171d", fg="#ffffff", font=("Segoe UI", 12, "bold")
-        )
-        self.lbl_title.pack(side="left")
-
-        self.btn_settings = ttk.Button(top, text="Settings", style="Dark.TButton", command=self.open_settings)
-        self.btn_settings.pack(side="right")
-
         self.lbl_file = ttk.Label(self.panel, style="Dark.TLabel")
-        self.lbl_file.pack(anchor="w", pady=(10, 2))
+        self.lbl_file.pack(anchor="w", pady=(2, 2))
 
         file_row = tk.Frame(self.panel, bg="#14171d")
         file_row.pack(fill="x")
@@ -343,7 +361,7 @@ class LauncherGUI:
         self.btn_browse.pack(side="left", padx=(6, 0))
 
         self.lbl_date = ttk.Label(self.panel, style="Dark.TLabel")
-        self.lbl_date.pack(anchor="w", pady=(10, 2))
+        self.lbl_date.pack(anchor="w", pady=(12, 2))
 
         date_row = tk.Frame(self.panel, bg="#14171d")
         date_row.pack(fill="x")
@@ -362,12 +380,20 @@ class LauncherGUI:
         self.btn_start.pack(side="right")
 
         self.lbl_extra = ttk.Label(self.panel, style="Dark.TLabel")
-        self.lbl_extra.pack(anchor="w", pady=(10, 2))
+        self.lbl_extra.pack(anchor="w", pady=(12, 2))
         self.extra_var = tk.StringVar(value=self.cfg.get("extra_proc", ""))
         ttk.Entry(self.panel, textvariable=self.extra_var, style="Dark.TEntry").pack(fill="x")
 
-        self.lbl_status = ttk.Label(self.panel, style="Muted.TLabel")
-        self.lbl_status.pack(anchor="w", pady=(14, 0))
+        bottom_row = tk.Frame(self.panel, bg="#14171d")
+        bottom_row.pack(side="bottom", fill="x", pady=(10, 0))
+
+        self.lbl_status = ttk.Label(bottom_row, style="Muted.TLabel")
+        self.lbl_status.pack(side="left", anchor="s")
+
+        self.btn_settings = ttk.Button(
+            bottom_row, text="⚙", width=3, style="Icon.TButton", command=self.open_settings
+        )
+        self.btn_settings.pack(side="right", anchor="s")
 
     def _init_default_date(self):
         target = datetime.date.today() - datetime.timedelta(days=30)
@@ -400,13 +426,11 @@ class LauncherGUI:
     def refresh_ui(self):
         t = self.t()
         self.root.title(t["title"])
-        self.lbl_title.config(text=t["title"])
         self.lbl_file.config(text=t["game_file"])
         self.btn_browse.config(text=t["browse"])
         self.lbl_date.config(text=t["target_date"])
         self.lbl_extra.config(text=t["extra_proc"])
         self.btn_start.config(text=t["start"])
-        self.btn_settings.config(text=t["settings"])
         self._draw_bg()
         self._render_status()
 
@@ -473,7 +497,8 @@ class LauncherGUI:
         ).start()
 
     def _run_session(self, exe_path: str, target_date: datetime.date, extra_proc: str, scan_2s: bool):
-        orig_local = datetime.datetime.now().astimezone()
+        orig_utc = datetime.datetime.now(datetime.timezone.utc)
+        orig_local = orig_utc.astimezone()
         t0 = time.monotonic()
 
         target_local = datetime.datetime.combine(
@@ -509,7 +534,7 @@ class LauncherGUI:
         finally:
             elapsed = time.monotonic() - t0
             self._set_status_key("restoring")
-            res_key = restore_clock(orig_local, elapsed)
+            res_key = restore_clock(orig_utc, elapsed)
             self._set_status_key(res_key)
             self.root.after(0, self._unlock)
 
